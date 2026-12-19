@@ -1,0 +1,707 @@
+"""Pocket Option supply/demand alert bot. Informational only; never places trades.
+OTC: builds genuine 10-second candles from OTCharts live ticks (warm-up from 5s bars).
+Forex: reads genuine 1-minute candles from OTCharts REST.
+Install: pip install requests pandas
+Railway start command: python pocket_option_sd_10s_bot.py
+"""
+import os, sys, csv, time, json, threading, logging
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+import requests
+import pandas as pd
+
+# ---------------- SETTINGS ----------------
+API_KEY = os.getenv('OTCHARTS_API_KEY') or os.getenv('OTC_API_KEY', '')
+TG_TOKEN = os.getenv('BOT_TOKEN') or os.getenv('TG_TOKEN') or os.getenv('TELEGRAM_BOT_TOKEN', '')
+CHAT_ID = os.getenv('ALERT_CHAT_ID') or os.getenv('TG_CHAT_ID') or os.getenv('CHAT_ID', '')
+BASE_URL = os.getenv('OTCHARTS_BASE_URL', 'https://otcharts.com').rstrip('/')
+
+DEFAULT_PAIRS = 'EURUSD,GBPUSD,AUDUSD,USDJPY,USDCAD,USDCHF,NZDUSD,EURGBP,EURJPY,GBPJPY'
+BASE_PAIRS = [x.strip().upper().replace('/', '').replace('-', '') for x in os.getenv('PAIRS', DEFAULT_PAIRS).split(',') if x.strip()]
+BASE_PAIRS = list(dict.fromkeys(BASE_PAIRS))[:10]
+OTC_SYMBOLS = [x + '_otc' for x in BASE_PAIRS]
+FOREX_SYMBOLS = BASE_PAIRS[:]
+
+MIN_TOUCHES = int(os.getenv('MIN_TOUCHES', '2'))   # rejections needed to form a zone (2 = bounced twice)
+CANDLE_ZONE_MAX_PIPS = float(os.getenv('CANDLE_ZONE_MAX_PIPS', '3.0'))  # max width of a merged candle zone
+MAX_ZONE_WIDTH_PIPS = float(os.getenv('MAX_ZONE_WIDTH_PIPS', '1.0'))
+MAX_ENTRY_DISTANCE_PIPS = float(os.getenv('MAX_ENTRY_DISTANCE_PIPS', '0.2'))
+CONFIRM_BODY = float(os.getenv('CONFIRM_BODY', '0.60'))
+MIN_REJECTION_WICK_RATIO = float(os.getenv('MIN_REJECTION_WICK_RATIO', '0.15'))
+MAX_ZONES = 2
+COOLDOWN_SECONDS = int(os.getenv('COOLDOWN_SECONDS', '300'))
+ZONE_COOLDOWN_SECONDS = int(os.getenv('ZONE_COOLDOWN_SECONDS', '900'))
+MIN_PAYOUT = float(os.getenv('MIN_PAYOUT', '0'))  # 0 = no payout filter; OTCharts may omit payout
+
+# --- zone quality + trend filter ---
+TREND_FILTER = os.getenv('TREND_FILTER', 'with').lower()  # with | not_against | off
+TREND_MIN_PIPS = float(os.getenv('TREND_MIN_PIPS', '2.0'))       # EMA9-EMA21 gap (1m for OTC, 5m for forex) to call a trend
+MIN_REACTION_PIPS = float(os.getenv('MIN_REACTION_PIPS', '1.5')) # a pivot counts only if price moved this far away after it
+APPROACH_PIPS = float(os.getenv('APPROACH_PIPS', '0.8'))         # price must come from at least this far before touching the zone
+ZONE_MAX_AGE = int(os.getenv('ZONE_MAX_AGE', '500'))             # ignore zones whose last pivot is older than N candles
+SIGNAL_LOG = os.getenv('SIGNAL_LOG', 'signals.csv')              # use a Railway Volume path (e.g. /data/signals.csv) to keep it
+PAYOUT_ASSUMED = float(os.getenv('PAYOUT_ASSUMED', '0.85'))      # only used to print the break-even win rate
+
+SESSION = requests.Session()
+SESSION.headers.update({'Authorization': f'Bearer {API_KEY}', 'User-Agent': 'PO-SupplyDemand-Alerts/1.0'})
+LOCK = threading.RLock()
+CANDLES = {'otc': defaultdict(lambda: deque(maxlen=800)), 'forex': defaultdict(lambda: deque(maxlen=800))}
+LIVE_BUCKETS = defaultdict(dict)
+LAST_ALERT = {}
+LAST_ZONE_ALERT = {}
+LAST_PROCESSED = {}
+LAST_TICK = {}
+STOP = threading.Event()
+FOREX_ENABLED = True
+PENDING = []
+RESULTS = []
+
+class Redact(logging.Filter):
+    """Never let the Telegram token / API key reach the logs (requests errors contain the full URL)."""
+    def filter(self, record):
+        msg = record.getMessage()
+        for secret in (TG_TOKEN, API_KEY):
+            if secret:
+                msg = msg.replace(secret, '***')
+        record.msg, record.args = msg, ()
+        return True
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+_handler.addFilter(Redact())
+logging.basicConfig(level=logging.INFO, handlers=[_handler])
+logging.getLogger('urllib3').setLevel(logging.WARNING)
+log = logging.getLogger('sd-bot')
+
+
+def pip_size(symbol):
+    return 0.01 if 'JPY' in symbol else 0.0001
+
+
+def dec(symbol):
+    return 3 if 'JPY' in symbol else 5
+
+
+def api_get(path, params=None, timeout=20, stream=False):
+    r = SESSION.get(BASE_URL + path, params=params, timeout=timeout, stream=stream)
+    if not r.ok:
+        try: detail = r.json()
+        except Exception: detail = r.text[:300]
+        raise RuntimeError(f'OTCharts HTTP {r.status_code}: {detail}')
+    return r
+
+
+def telegram(method, payload=None, timeout=15):
+    if not TG_TOKEN:
+        return None
+    r = requests.post(f'https://api.telegram.org/bot{TG_TOKEN}/{method}', json=payload or {}, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get('ok'):
+        raise RuntimeError(data.get('description', 'Telegram error'))
+    return data.get('result')
+
+
+def send(text):
+    log.info(text.replace('\n', ' | '))
+    if TG_TOKEN and CHAT_ID:
+        try: telegram('sendMessage', {'chat_id': CHAT_ID, 'text': text})
+        except Exception as e: log.warning('Telegram send failed: %s', type(e).__name__)
+
+
+def parse_candle(row, venue):
+    t = float(row.get('time', 0))
+    # Pocket Option OTC candles use broker clock UTC+2 in OTCharts.
+    if venue == 'otc': t -= 7200
+    return {'time': int(t), 'open': float(row['open']), 'high': float(row['high']),
+            'low': float(row['low']), 'close': float(row['close'])}
+
+
+def seed_history(venue, symbol, tf, limit=450):
+    data = api_get('/v1/candles', {'venue': venue, 'symbol': symbol, 'tf': tf, 'limit': limit}).json()
+    rows = data.get('candles') or data.get('data') or []
+    parsed = [parse_candle(x, venue) for x in rows]
+    with LOCK:
+        q = CANDLES[venue][symbol]
+        q.clear()
+        for c in parsed: q.append(c)
+    log.info('Warm-up %s %s: %s candles', venue, symbol, len(parsed))
+
+
+def add_tick(symbol, raw_time, price):
+    # OTCharts Pocket Option feed clock is UTC+2; convert to UTC bucket.
+    ts = int(float(raw_time)) - 7200
+    LAST_TICK[symbol] = ts
+    bucket = ts // 10 * 10
+    with LOCK:
+        cur = LIVE_BUCKETS[symbol].get('current')
+        if cur is None:
+            LIVE_BUCKETS[symbol]['current'] = {'time': bucket, 'open': price, 'high': price, 'low': price, 'close': price}
+            return
+        if bucket < cur['time']:
+            return
+        if bucket == cur['time']:
+            cur['high'] = max(cur['high'], price); cur['low'] = min(cur['low'], price); cur['close'] = price
+            return
+        # Append the last completed bucket even if the feed skipped one or more
+        # intervals. Missing intervals are never fabricated.
+        CANDLES['otc'][symbol].append(cur.copy())
+        LIVE_BUCKETS[symbol]['current'] = {'time': bucket, 'open': price, 'high': price, 'low': price, 'close': price}
+
+
+def otc_stream_loop():
+    symbols = ','.join(OTC_SYMBOLS)
+    while not STOP.is_set():
+        try:
+            log.info('Opening OTC live stream for %d symbols', len(OTC_SYMBOLS))
+            r = api_get('/v1/stream', {'venue': 'otc', 'symbol': symbols}, timeout=(15, 45), stream=True)
+            event = None
+            for raw in r.iter_lines(decode_unicode=True):
+                if STOP.is_set(): break
+                if not raw: event = None; continue
+                if raw.startswith('event:'):
+                    event = raw.split(':', 1)[1].strip(); continue
+                if raw.startswith('data:'):
+                    try: payload = json.loads(raw.split(':', 1)[1].strip())
+                    except Exception: continue
+                    if event == 'tick' or ('price' in payload and 'symbol' in payload and 'time' in payload):
+                        sym = payload.get('symbol')
+                        if sym in OTC_SYMBOLS:
+                            add_tick(sym, payload['time'], float(payload['price']))
+                    elif event in ('closed', 'dropped', 'replaced'):
+                        log.warning('OTC stream %s: %s', event, payload)
+            r.close()
+        except Exception as e:
+            log.warning('OTC stream reconnect: %s', e)
+        STOP.wait(3)
+
+
+def forex_poll_loop():
+    # One request per real-market pair per minute; do not poll candle history more frequently.
+    if not FOREX_ENABLED:
+        return
+    while not STOP.is_set():
+        now = time.time()
+        # poll shortly after each minute closes
+        delay = 2 - (now % 60)
+        if delay > 0: STOP.wait(delay)
+        for sym in FOREX_SYMBOLS:
+            if STOP.is_set(): break
+            try:
+                data = api_get('/v1/candles', {'venue': 'forex', 'symbol': sym, 'tf': 60, 'limit': 400}).json()
+                rows = data.get('candles') or data.get('data') or []
+                parsed = [parse_candle(x, 'forex') for x in rows]
+                with LOCK:
+                    q = CANDLES['forex'][sym]
+                    for c in parsed:
+                        if not q or c['time'] > q[-1]['time']:
+                            q.append(c)
+                        elif c['time'] == q[-1]['time']:
+                            q[-1] = c
+                if not rows: log.warning('No forex candles for %s', sym)
+            except Exception as e:
+                log.warning('Forex %s fetch failed: %s', sym, e)
+        # keep the loop aligned; 10 pairs x 1 request per minute
+
+
+def aggregate(rows, bucket_sec, tf):
+    """Merge candles of length tf into completed candles of length bucket_sec."""
+    out, cur = [], None
+    for c in rows:
+        b = c['time'] // bucket_sec * bucket_sec
+        if cur is None or cur['time'] != b:
+            if cur is not None:
+                out.append(cur)
+            cur = {'time': b, 'open': c['open'], 'high': c['high'], 'low': c['low'], 'close': c['close']}
+        else:
+            cur['high'] = max(cur['high'], c['high'])
+            cur['low'] = min(cur['low'], c['low'])
+            cur['close'] = c['close']
+    # keep the last bucket only if its final source candle closes the bucket
+    if cur is not None and rows[-1]['time'] + tf >= cur['time'] + bucket_sec:
+        out.append(cur)
+    return out
+
+
+def ema(vals, n):
+    k = 2.0 / (n + 1)
+    e = vals[0]
+    out = [e]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def trend_state(rows, symbol, venue):
+    """Return (UP | DOWN | RANGE, EMA9-EMA21 gap in pips) on a bigger timeframe."""
+    if not rows:
+        return 'RANGE', 0.0
+    pip = pip_size(symbol)
+    tf, bucket = (10, 60) if venue == 'otc' else (60, 300)
+    big = aggregate(rows, bucket, tf)
+    if len(big) < 30:
+        return 'RANGE', 0.0
+    closes = [c['close'] for c in big]
+    fast, slow = ema(closes, 9), ema(closes, 21)
+    gap = (fast[-1] - slow[-1]) / pip
+    slope = (slow[-1] - slow[-6]) / pip
+    if gap >= TREND_MIN_PIPS and slope > 0:
+        return 'UP', gap
+    if gap <= -TREND_MIN_PIPS and slope < 0:
+        return 'DOWN', gap
+    return 'RANGE', gap
+
+
+CSV_FIELDS = ['utc_time', 'venue', 'symbol', 'direction', 'trend', 'touches', 'zone',
+              'entry', 'exit', 'expiry_s', 'suggested_s', 'result']
+
+
+def track_signal(venue, sym, s):
+    """Remember a sent signal so its outcome can be scored at 20/30/60 s (forex: 60 s)."""
+    tf = 10 if venue == 'otc' else 60
+    close_t = s['time'] + tf
+    z = s['zone']
+    dc = dec(sym.replace('_otc', ''))
+    with LOCK:
+        for e in ((20, 30, 60) if venue == 'otc' else (60,)):
+            PENDING.append({'venue': venue, 'sym': sym, 'dir': s['direction'], 'entry': s['price'],
+                            'due': close_t + e, 'exp': e, 'suggested': s['expiry'],
+                            'trend': s.get('trend', 'RANGE'), 'touches': z['touches'],
+                            'zone': f"{z['lo']:.{dc}f}-{z['hi']:.{dc}f}", 'tf': tf, 'sig_time': close_t})
+
+
+def record_result(row):
+    RESULTS.append(row)
+    try:
+        new = not os.path.exists(SIGNAL_LOG)
+        with open(SIGNAL_LOG, 'a', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+    except Exception as e:
+        log.warning('Could not write %s: %s', SIGNAL_LOG, type(e).__name__)
+
+
+def resolve_pending():
+    try:
+        done, now = [], time.time()
+        with LOCK:
+            keep = []
+            for p in PENDING:
+                rows = CANDLES[p['venue']][p['sym']]
+                exit_c = None
+                for c in reversed(rows):          # earliest candle that closes at/after the expiry time
+                    if c['time'] + p['tf'] >= p['due']:
+                        exit_c = c
+                    else:
+                        break
+                if exit_c is None:
+                    if now <= p['due'] + 180:
+                        keep.append(p)
+                    continue
+                if exit_c['time'] + p['tf'] - p['due'] > 2 * p['tf']:
+                    continue                      # feed gap: no reliable exit price
+                ex = exit_c['close']
+                if ex == p['entry']:
+                    res = 'DRAW'
+                elif (ex > p['entry']) == (p['dir'] == 'CALL'):
+                    res = 'WIN'
+                else:
+                    res = 'LOSS'
+                dc = dec(p['sym'].replace('_otc', ''))
+                done.append({'utc_time': datetime.fromtimestamp(p['sig_time'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                             'venue': p['venue'], 'symbol': p['sym'].replace('_otc', ''), 'direction': p['dir'],
+                             'trend': p['trend'], 'touches': p['touches'], 'zone': p['zone'],
+                             'entry': f"{p['entry']:.{dc}f}", 'exit': f"{ex:.{dc}f}",
+                             'expiry_s': p['exp'], 'suggested_s': p['suggested'], 'result': res})
+            PENDING[:] = keep
+        for row in done:
+            record_result(row)
+    except Exception as e:
+        log.warning('resolve_pending: %s', type(e).__name__)
+
+
+def load_results():
+    try:
+        with open(SIGNAL_LOG, encoding='utf-8') as f:
+            for r in csv.DictReader(f):
+                r['expiry_s'] = int(r['expiry_s'])
+                r['suggested_s'] = int(r['suggested_s'])
+                RESULTS.append(r)
+        log.info('Loaded %d past results from %s', len(RESULTS), SIGNAL_LOG)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning('Could not read %s: %s', SIGNAL_LOG, type(e).__name__)
+
+
+def _wl(rs):
+    w = sum(1 for r in rs if r['result'] == 'WIN')
+    l = sum(1 for r in rs if r['result'] == 'LOSS')
+    return w, l, (100.0 * w / (w + l) if w + l else 0.0)
+
+
+def stats_text():
+    if not RESULTS:
+        return 'ما فيه نتائج بعد. كل إشارة تُسجَّل نتيجتها بعد 20/30/60 ثانية.'
+    sigs = [r for r in RESULTS if r['expiry_s'] == 60]
+    be = 100.0 / (1 + PAYOUT_ASSUMED)
+    lines = [f'📊 إحصائيات {len(sigs)} إشارة | نقطة التعادل ≈ {be:.0f}% (عائد {PAYOUT_ASSUMED*100:.0f}%)',
+             'حسب مدة الانتهاء:']
+    for e in (20, 30, 60):
+        rs = [r for r in RESULTS if r['expiry_s'] == e]
+        if rs:
+            w, l, p = _wl(rs)
+            lines.append(f'• {e}ث: {w} ربح / {l} خسارة = {p:.0f}%')
+    sug = [r for r in RESULTS if r['expiry_s'] == r['suggested_s']]
+    if sug:
+        w, l, p = _wl(sug)
+        lines.append(f'بالمدة المقترحة من البوت: {w} / {l} = {p:.0f}%')
+    lines.append('حسب الترند (مدة 60ث):')
+    groups = (('مع الترند', [r for r in sigs if (r['direction'], r['trend']) in (('CALL', 'UP'), ('PUT', 'DOWN'))]),
+              ('عرضي', [r for r in sigs if r['trend'] == 'RANGE']),
+              ('ضد الترند', [r for r in sigs if (r['direction'], r['trend']) in (('CALL', 'DOWN'), ('PUT', 'UP'))]))
+    for name, rs in groups:
+        if rs:
+            w, l, p = _wl(rs)
+            lines.append(f'• {name}: {w} / {l} = {p:.0f}%')
+    if len(sigs) < 100:
+        lines.append('⚠️ العينة أقل من 100 إشارة، لا تعتمد على النسبة بعد.')
+    return '\n'.join(lines)
+
+
+def trend_report():
+    names = {'UP': 'صاعد 📈', 'DOWN': 'هابط 📉', 'RANGE': 'عرضي ↔️'}
+    out = [f'الترند (فريم دقيقة) | الفلتر: {TREND_FILTER}']
+    for sym in OTC_SYMBOLS:
+        with LOCK: rows = list(CANDLES['otc'][sym])
+        st, gap = trend_state(rows, sym.replace('_otc', ''), 'otc')
+        out.append(f'{sym.replace("_otc", "")}: {names[st]} ({gap:+.1f} pip)')
+    return '\n'.join(out)
+
+
+def zone_cap(pip):
+    return CANDLE_ZONE_MAX_PIPS * pip
+
+
+def zones_from_candles(rows, symbol):
+    """Support/resistance zones taken from the SHAPE of swing candles, not from a price number.
+    Support zone    = the swing-low candle's lower wick + lower body edge (low -> min(open, close)).
+    Resistance zone = the swing-high candle's upper body edge + upper wick (max(open, close) -> high).
+    Swing candles whose areas overlap are merged; a zone needs MIN_TOUCHES (default 2) separate
+    rejections, each followed by a real move away (MIN_REACTION_PIPS). Broken zones are discarded."""
+    if len(rows) < 40:
+        return []
+    df = pd.DataFrame(list(rows))
+    pip = pip_size(symbol)
+    max_width = zone_cap(pip)
+    tol = 0.2 * pip
+    min_react = MIN_REACTION_PIPS * pip
+    O = df.open.astype(float).values
+    H = df.high.astype(float).values
+    L = df.low.astype(float).values
+    C = df.close.astype(float).values
+    pivots = []   # (kind, idx, zone_lo, zone_hi)
+    # Confirmed 3-left/3-right swings; the last 3 bars cannot be confirmed yet.
+    for i in range(3, len(df) - 3):
+        body_hi, body_lo = max(O[i], C[i]), min(O[i], C[i])
+        if H[i] >= H[i-3:i+4].max() and H[i] - L[i+1:i+13].min() >= min_react:
+            pivots.append(('R', i, float(body_hi), float(H[i])))
+        if L[i] <= L[i-3:i+4].min() and H[i+1:i+13].max() - L[i] >= min_react:
+            pivots.append(('S', i, float(L[i]), float(body_lo)))
+
+    zones = []
+    for kind in ('S', 'R'):
+        items = sorted((lo, hi, idx) for k, idx, lo, hi in pivots if k == kind)
+        groups = []
+        for lo, hi, idx in items:
+            g = groups[-1] if groups else None
+            if g and lo <= g['hi'] + tol and max(g['hi'], hi) - g['lo'] <= max_width:
+                g['items'].append((lo, hi, idx))
+                g['hi'] = max(g['hi'], hi)
+            else:
+                groups.append({'items': [(lo, hi, idx)], 'lo': lo, 'hi': hi})
+
+        for g in groups:
+            # one rejection = one swing event: pivots closer than 3 bars are the same event
+            unique = []
+            for lo, hi, idx in sorted(g['items'], key=lambda x: x[2]):
+                if not unique or idx - unique[-1][2] >= 3:
+                    unique.append((lo, hi, idx))
+                elif (kind == 'S' and lo < unique[-1][0]) or (kind == 'R' and hi > unique[-1][1]):
+                    unique[-1] = (lo, hi, idx)
+            if len(unique) < MIN_TOUCHES:
+                continue
+            lo = min(u[0] for u in unique)
+            hi = max(u[1] for u in unique)
+            if hi - lo > max_width + 1e-12:
+                continue
+            last_pivot_idx = max(u[2] for u in unique)
+            if len(df) - last_pivot_idx > ZONE_MAX_AGE:
+                continue                          # stale zone
+            # Discard the zone if a later completed candle closed through its far edge.
+            later = C[last_pivot_idx + 1:]
+            if kind == 'S' and len(later) and (later < lo).any():
+                continue
+            if kind == 'R' and len(later) and (later > hi).any():
+                continue
+            zones.append({'kind': kind, 'lo': lo, 'hi': hi,
+                          'touches': len(unique), 'last_pivot_idx': last_pivot_idx})
+    zones.sort(key=lambda z: (-z['touches'], z['hi'] - z['lo']))
+    return zones[:MAX_ZONES]
+
+
+def assess(rows, symbol, venue):
+    if len(rows) < 40:
+        return None
+
+    # Only completed candles are expected in rows.
+    last = rows[-1]
+    pip = pip_size(symbol)
+    rng = last['high'] - last['low']
+    if rng <= 0:
+        return None
+
+    body = abs(last['close'] - last['open'])
+    body_ratio = body / rng
+    if body_ratio < CONFIRM_BODY:
+        return None
+
+    zones = zones_from_candles(rows[:-1], symbol)
+    trend, trend_pips = trend_state(rows, symbol, venue)
+    prev = rows[-9:-1]
+    best = None
+    for z in zones:
+        width = z['hi'] - z['lo']
+        if width > zone_cap(pip) + 1e-12:
+            continue
+
+        if z['kind'] == 'S':
+            # Demand: price must touch the zone, reject it, and close above its upper edge.
+            touched = last['low'] <= z['hi'] and last['high'] >= z['lo']
+            held = last['close'] > z['hi']
+            aligned = last['close'] > last['open']
+            rejection_wick = min(last['open'], last['close']) - last['low']
+            dist = max(last['close'] - z['hi'], 0.0)
+            direction = 'CALL'
+        else:
+            # Supply: price must touch the zone, reject it, and close below its lower edge.
+            touched = last['high'] >= z['lo'] and last['low'] <= z['hi']
+            held = last['close'] < z['lo']
+            aligned = last['close'] < last['open']
+            rejection_wick = last['high'] - max(last['open'], last['close'])
+            dist = max(z['lo'] - last['close'], 0.0)
+            direction = 'PUT'
+
+        # Require a visible rejection wick; avoids treating a plain directional candle as rejection.
+        wick_ratio = rejection_wick / rng
+        if not (touched and held and aligned):
+            continue
+        if wick_ratio < MIN_REJECTION_WICK_RATIO:
+            continue
+        if dist > MAX_ENTRY_DISTANCE_PIPS * pip + 1e-12:
+            continue
+
+        # Trend filter: never fade the 1-minute trend (a demand zone inside a downtrend is usually just a pause).
+        if TREND_FILTER != 'off':
+            if direction == 'CALL' and trend == 'DOWN':
+                continue
+            if direction == 'PUT' and trend == 'UP':
+                continue
+            if TREND_FILTER == 'with' and trend == 'RANGE':
+                continue
+        # Approach: price must have travelled into the zone, not been chopping inside it.
+        if direction == 'CALL' and max(c['high'] for c in prev) < z['hi'] + APPROACH_PIPS * pip:
+            continue
+        if direction == 'PUT' and min(c['low'] for c in prev) > z['lo'] - APPROACH_PIPS * pip:
+            continue
+
+        # Expiry remains a heuristic; validate each duration with demo results.
+        if body_ratio >= 0.80 and z['touches'] >= 4 and wick_ratio >= 0.20:
+            expiry = 20
+        elif body_ratio >= 0.70 and z['touches'] >= 3:
+            expiry = 30
+        else:
+            expiry = 60
+
+        score = (z['touches'] * 10
+                 + body_ratio * 5
+                 + wick_ratio * 3
+                 - dist / pip
+                 - width / pip)
+        if best is None or score > best['score']:
+            best = {'direction': direction, 'zone': z, 'body': body_ratio,
+                    'wick': wick_ratio, 'dist': dist, 'expiry': expiry,
+                    'score': score, 'price': last['close'], 'time': last['time'],
+                    'trend': trend, 'trend_pips': trend_pips}
+    return best
+
+
+def format_signal(venue, symbol, s):
+    name = symbol.replace('_otc', '')
+    market = 'OTC' if venue == 'otc' else 'FOREX'
+    d = 'أعلى 🟢 CALL' if s['direction'] == 'CALL' else 'أقل 🔴 PUT'
+    pip = pip_size(name); dc = dec(name); z = s['zone']
+    t = datetime.fromtimestamp(s['time'] + (10 if venue == 'otc' else 60), timezone.utc)
+    tr = {'UP': 'صاعد 📈', 'DOWN': 'هابط 📉', 'RANGE': 'عرضي ↔️'}[s.get('trend', 'RANGE')]
+    tr += f' ({s.get("trend_pips", 0.0):+.1f} pip)'
+    return (f'🔔 إشارة عرض وطلب — {market}\n'
+            f'⏱ الفريم: {"10 ثوانٍ" if venue == "otc" else "1 دقيقة"} | {name}\n'
+            f'الاتجاه: {d}\nالسعر المرجعي: {s["price"]:.{dc}f}\n'
+            f'المنطقة: {z["lo"]:.{dc}f} – {z["hi"]:.{dc}f} | {z["touches"]} لمسات\n'
+            f'ترند السوق (دقيقة): {tr}\n'
+            f'تأكيد جسم الشمعة: {s["body"]*100:.0f}% | ذيل الرفض: {s.get("wick", 0)*100:.0f}% | البعد عن أقرب حد للمنطقة: {s["dist"]/pip:.2f} pip\n'
+            f'⏳ الانتهاء المقترح: {s["expiry"]} ثانية\n'
+            f'وقت إغلاق شمعة التأكيد: {t.strftime("%H:%M:%S")} UTC\n'
+            '⚠️ تنبيه تجريبي للمراجعة على حساب تجريبي؛ لا يفتح صفقات تلقائيًا.')
+
+
+def scan_loop():
+    while not STOP.is_set():
+        for venue, symbols in (('otc', OTC_SYMBOLS), ('forex', FOREX_SYMBOLS)):
+            for sym in symbols:
+                with LOCK: rows = list(CANDLES[venue][sym])
+                if len(rows) < 40: continue
+                last_t = rows[-1]['time']
+                key = (venue, sym)
+                if LAST_PROCESSED.get(key) == last_t: continue
+                LAST_PROCESSED[key] = last_t
+                try:
+                    sig = assess(rows, sym.replace('_otc', ''), venue)
+                except Exception as e:      # one bad pair must not stop the whole scanner
+                    log.warning('assess %s failed: %s: %s', sym, type(e).__name__, e)
+                    continue
+                if not sig: continue
+                alert_key = (venue, sym)
+                zone = sig['zone']
+                # Suppress repeats for the same pair and same price zone, in addition
+                # to the general pair cooldown. Round by the instrument's pip size.
+                pip = pip_size(sym.replace('_otc', ''))
+                zone_key = (venue, sym, zone['kind'], round(zone['lo'] / pip), round(zone['hi'] / pip))
+                now = time.time()
+                if now - LAST_ALERT.get(alert_key, 0) < COOLDOWN_SECONDS:
+                    continue
+                if now - LAST_ZONE_ALERT.get(zone_key, 0) < ZONE_COOLDOWN_SECONDS:
+                    continue
+                LAST_ALERT[alert_key] = now
+                LAST_ZONE_ALERT[zone_key] = now
+                send(format_signal(venue, sym, sig))
+                track_signal(venue, sym, sig)
+        resolve_pending()
+        STOP.wait(1)
+
+
+def telegram_loop():
+    if not TG_TOKEN: return
+    offset = None
+    while not STOP.is_set():
+        try:
+            params = {'timeout': 20}
+            if offset is not None: params['offset'] = offset
+            r = requests.get(f'https://api.telegram.org/bot{TG_TOKEN}/getUpdates', params=params, timeout=25)
+            r.raise_for_status()
+            for update in r.json().get('result', []):
+                offset = update['update_id'] + 1
+                msg = update.get('message') or {}
+                chat = str((msg.get('chat') or {}).get('id', ''))
+                txt = (msg.get('text') or '').strip().lower()
+                if not chat or (CHAT_ID and chat != str(CHAT_ID)): continue
+                if txt in ('/start','/help'):
+                    telegram('sendMessage', {'chat_id': chat, 'text':
+                        'البوت تنبيهات فقط. OTC: فريم 10 ثوانٍ من بث الأسعار. Forex: فريم دقيقة.\n'
+                        f'الاستراتيجية: مناطق دعم ومقاومة من شكل الشموع (ذيل + حافة الجسم)، ارتدت {MIN_TOUCHES} مرات، أقوى منطقتين، تأكيد شمعة ≥{CONFIRM_BODY*100:.0f}%، قرب الدخول ≤{MAX_ENTRY_DISTANCE_PIPS} pip.\n'
+                        'الانتهاء يختاره البوت: 20/30/60 ثانية.\n'
+                        f'فلتر الترند: {TREND_FILTER} | منطقة تُحسب فقط لو ارتد السعر منها ≥{MIN_REACTION_PIPS} pip.\n'
+                        '/status حالة التشغيل | /diag تشخيص | /trend الترند الحالي | /stats نتائج الإشارات.'})
+                elif txt == '/stats':
+                    telegram('sendMessage', {'chat_id': chat, 'text': stats_text()})
+                elif txt == '/trend':
+                    telegram('sendMessage', {'chat_id': chat, 'text': trend_report()})
+                elif txt in ('/status', '/diag'):
+                    with LOCK:
+                        counts = {v: {k: len(q) for k, q in CANDLES[v].items()} for v in CANDLES}
+                        latest = {v: {k: (q[-1]['time'] if q else None) for k, q in CANDLES[v].items()} for v in CANDLES}
+                        ticks = dict(LAST_TICK)
+                    if txt == '/status':
+                        report = (f'البوت يعمل. OTC={len(OTC_SYMBOLS)} زوج، Forex={len(FOREX_SYMBOLS) if FOREX_ENABLED else 0} زوج.\n'
+                                  f'الشموع المحمّلة: {json.dumps(counts, ensure_ascii=False)}')
+                    else:
+                        otc_stream = ', '.join(f'{x}: {"وصلت بيانات" if x in ticks else "لم تصل بيانات بعد"}' for x in OTC_SYMBOLS)
+                        report = ('🔬 تشخيص البوت\n'
+                                  f'OTC: {len(OTC_SYMBOLS)} زوج | Forex مفعّل: {"نعم" if FOREX_ENABLED else "لا"}\n'
+                                  f'عدد الشموع: {json.dumps(counts, ensure_ascii=False)}\n'
+                                  f'آخر إغلاق UTC: {json.dumps(latest, ensure_ascii=False)}\n'
+                                  f'حالة بث OTC: {otc_stream}\n'
+                                  f'شروط الفلترة: لمسات≥{MIN_TOUCHES} | عرض المنطقة≤{CANDLE_ZONE_MAX_PIPS} pip | جسم≥{CONFIRM_BODY*100:.0f}% | ذيل رفض≥{MIN_REJECTION_WICK_RATIO*100:.0f}% | بعد≤{MAX_ENTRY_DISTANCE_PIPS} pip')
+                    telegram('sendMessage', {'chat_id': chat, 'text': report})
+        except Exception as e:
+            log.warning('Telegram polling: %s', type(e).__name__); STOP.wait(3)
+
+
+def startup():
+    global FOREX_ENABLED
+    if not API_KEY: raise SystemExit('ضع OTCHARTS_API_KEY في Railway Variables')
+    if not TG_TOKEN or not CHAT_ID: raise SystemExit('ضع BOT_TOKEN و ALERT_CHAT_ID في Railway Variables')
+    # Verify account books first; no secret is printed.
+    venues = None
+    for attempt in range(1, 7):                  # a temporary API error must not crash the deployment
+        try:
+            venues = api_get('/v1/venues').json().get('venues', [])
+            break
+        except Exception as e:
+            log.warning('OTCharts /v1/venues attempt %d/6 failed: %s', attempt, e)
+            if attempt == 6: raise
+            time.sleep(5 * attempt)
+    access = {v['id']: v.get('open', False) for v in venues}
+    if not access.get('otc'): raise SystemExit('حساب OTCharts لا يفتح كتاب otc (Pocket Option OTC).')
+    FOREX_ENABLED = bool(access.get('forex'))
+    if not FOREX_ENABLED: log.warning('كتاب forex غير مفتوح في مفتاحك؛ تنبيهات الفوركس الحقيقي لن تعمل حتى تفتح الكتاب.')
+    # Warm-up: one historical request per OTC pair, 5-second candles aggregated into 10-second candles.
+    for sym in OTC_SYMBOLS:
+        try:
+            data = api_get('/v1/candles', {'venue':'otc','symbol':sym,'tf':5,'limit':500}).json()
+            raw = data.get('candles') or []
+            parsed = [parse_candle(x,'otc') for x in raw]
+            grouped = defaultdict(list)
+            for c in parsed:
+                b = c['time'] // 10 * 10
+                grouped[b].append(c)
+            with LOCK:
+                q=CANDLES['otc'][sym]; q.clear()
+                for b, parts in sorted(grouped.items()):
+                    # A complete 10s warm-up candle must contain both 5s halves.
+                    starts = sorted({x['time'] for x in parts})
+                    if len(starts) != 2 or starts[1] - starts[0] != 5 or starts[0] // 10 * 10 != b:
+                        continue
+                    parts.sort(key=lambda x: x['time'])
+                    q.append({'time': b, 'open': parts[0]['open'],
+                              'high': max(x['high'] for x in parts),
+                              'low': min(x['low'] for x in parts),
+                              'close': parts[-1]['close']})
+        except Exception as e: log.warning('OTC history %s unavailable: %s', sym, e)
+    # Forex warm-up, one request per pair.
+    if access.get('forex'):
+        for sym in FOREX_SYMBOLS:
+            try: seed_history('forex', sym, 60, 400)
+            except Exception as e: log.warning('Forex history %s unavailable: %s', sym, e)
+    load_results()
+    send(f'✅ بدأ بوت العرض والطلب. OTC فريم 10 ثوانٍ، والفوركس الحقيقي فريم دقيقة. فلتر الترند: {TREND_FILTER}. التنبيهات فقط دون تنفيذ صفقات.')
+
+
+def main():
+    startup()
+    threads = [threading.Thread(target=otc_stream_loop, daemon=True),
+               threading.Thread(target=forex_poll_loop, daemon=True),
+               threading.Thread(target=scan_loop, daemon=True),
+               threading.Thread(target=telegram_loop, daemon=True)]
+    for t in threads: t.start()
+    try:
+        while True: time.sleep(1)
+    except KeyboardInterrupt:
+        STOP.set()
+
+if __name__ == '__main__':
+    main()
