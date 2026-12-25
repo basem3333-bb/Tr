@@ -463,7 +463,7 @@ def assess_new_strategy(rows, symbol):
     macd_bear_cross = prev_macd_line >= prev_macd_signal and macd_line < macd_signal
     last, prev = rows[-1], rows[-2]
 
-    if ema50 > ema150 and macd_bull_cross and stoch_k <= STOCH_BUY_LEVEL:
+if ema50 > ema150 and macd_bull_cross and stoch_k <= STOCH_BUY_LEVEL:
     direction, trend = 'CALL', 'UP'
     price_ok = last['close'] > prev['close']
 
@@ -473,6 +473,7 @@ elif ema50 < ema150 and macd_bear_cross and stoch_k >= STOCH_SELL_LEVEL:
 
 else:
     return None
+
 
     # Price must confirm the signal direction, and the completed candle must be
     # directional, have a meaningful body, and not be unusually tiny.
