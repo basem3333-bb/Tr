@@ -1,0 +1,725 @@
+"""Pocket Option EMA + MACD + ZigZag + candle confirmation alert bot. Informational only; never places trades.
+OTC only: EMA 50/150, MACD 12/26/9, confirmed ZigZag market structure and candle confirmation use completed 10-second candles.
+Install: pip install requests
+Railway start command: python bot_ema_zigzag_10s.py
+"""
+import os, sys, csv, time, json, threading, logging
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+import requests
+
+# ---------------- SETTINGS ----------------
+API_KEY = os.getenv('OTCHARTS_API_KEY') or os.getenv('OTC_API_KEY', '')
+TG_TOKEN = os.getenv('BOT_TOKEN') or os.getenv('TG_TOKEN') or os.getenv('TELEGRAM_BOT_TOKEN', '')
+CHAT_ID = os.getenv('ALERT_CHAT_ID') or os.getenv('TG_CHAT_ID') or os.getenv('CHAT_ID', '')
+BASE_URL = os.getenv('OTCHARTS_BASE_URL', 'https://otcharts.com').rstrip('/')
+
+DEFAULT_PAIRS = 'EURUSD,GBPUSD,AUDUSD,USDJPY,USDCAD,USDCHF,NZDUSD,EURGBP,EURJPY,GBPJPY'
+BASE_PAIRS = [x.strip().upper().replace('/', '').replace('-', '') for x in os.getenv('PAIRS', DEFAULT_PAIRS).split(',') if x.strip()]
+BASE_PAIRS = list(dict.fromkeys(BASE_PAIRS))[:10]
+OTC_SYMBOLS = [x + '_otc' for x in BASE_PAIRS]
+FOREX_SYMBOLS = BASE_PAIRS[:]
+
+# --- Strategy: MACD crossover + EMA trend + confirmed ZigZag structure + candle confirmation ---
+EMA_FAST = 50
+EMA_SLOW = 150
+ZIGZAG_DEPTH = int(os.getenv('ZIGZAG_DEPTH', '3'))  # pivots are confirmed only after 3 candles to the right
+MACD_FAST = 12
+MACD_SLOW = 26
+MACD_SIGNAL = 9
+MACD_CROSS_LOOKBACK = 3  # accept a crossover on any of the last 3 completed candles
+MIN_CANDLE_BODY_RATIO = float(os.getenv('MIN_CANDLE_BODY_RATIO', '0.45'))
+MIN_CANDLE_RANGE_RATIO = float(os.getenv('MIN_CANDLE_RANGE_RATIO', '0.75'))
+CANDLE_CLOSE_EDGE_RATIO = float(os.getenv('CANDLE_CLOSE_EDGE_RATIO', '0.25'))
+EMA_TOUCH_TOLERANCE_PIPS = float(os.getenv('EMA_TOUCH_TOLERANCE_PIPS', '0.2'))
+MAX_SIGNAL_AGE_SECONDS = int(os.getenv('MAX_SIGNAL_AGE_SECONDS', '4'))
+MAX_DRIFT_PIPS = float(os.getenv('MAX_DRIFT_PIPS', '0.3'))
+COOLDOWN_SECONDS = int(os.getenv('COOLDOWN_SECONDS', '300'))
+MIN_PAYOUT = float(os.getenv('MIN_PAYOUT', '0'))
+
+
+SIGNAL_LOG = os.getenv('SIGNAL_LOG', 'signals_ema_zigzag.csv')              # use a Railway Volume path (e.g. /data/signals.csv) to keep it
+PAYOUT_ASSUMED = float(os.getenv('PAYOUT_ASSUMED', '0.85'))      # only used to print the break-even win rate
+
+
+SESSION = requests.Session()
+SESSION.headers.update({'Authorization': f'Bearer {API_KEY}', 'User-Agent': 'PO-EMA-ZigZag-Alerts/1.0'})
+LOCK = threading.RLock()
+CANDLES = {'otc': defaultdict(lambda: deque(maxlen=800)), 'forex': defaultdict(lambda: deque(maxlen=800))}
+LIVE_BUCKETS = defaultdict(dict)
+LAST_ALERT = {}
+LAST_PROCESSED = {}
+LAST_TICK = {}
+STOP = threading.Event()
+FOREX_ENABLED = False
+DIAG_COUNTS = defaultdict(lambda: defaultdict(int))
+PENDING = []
+RESULTS = []
+
+class Redact(logging.Filter):
+    """Never let the Telegram token / API key reach the logs (requests errors contain the full URL)."""
+    def filter(self, record):
+        msg = record.getMessage()
+        for secret in (TG_TOKEN, API_KEY):
+            if secret:
+                msg = msg.replace(secret, '***')
+        record.msg, record.args = msg, ()
+        return True
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+_handler.addFilter(Redact())
+logging.basicConfig(level=logging.INFO, handlers=[_handler])
+logging.getLogger('urllib3').setLevel(logging.WARNING)
+log = logging.getLogger('ema-zigzag-bot')
+
+
+def pip_size(symbol):
+    return 0.01 if 'JPY' in symbol else 0.0001
+
+
+def dec(symbol):
+    return 3 if 'JPY' in symbol else 5
+
+
+def api_get(path, params=None, timeout=20, stream=False):
+    r = SESSION.get(BASE_URL + path, params=params, timeout=timeout, stream=stream)
+    if not r.ok:
+        try: detail = r.json()
+        except Exception: detail = r.text[:300]
+        raise RuntimeError(f'OTCharts HTTP {r.status_code}: {detail}')
+    return r
+
+
+def telegram(method, payload=None, timeout=15):
+    if not TG_TOKEN:
+        return None
+    r = requests.post(f'https://api.telegram.org/bot{TG_TOKEN}/{method}', json=payload or {}, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get('ok'):
+        raise RuntimeError(data.get('description', 'Telegram error'))
+    return data.get('result')
+
+
+def send(text):
+    log.info(text.replace('\n', ' | '))
+    if TG_TOKEN and CHAT_ID:
+        try: telegram('sendMessage', {'chat_id': CHAT_ID, 'text': text})
+        except Exception as e: log.warning('Telegram send failed: %s', type(e).__name__)
+
+
+def parse_candle(row, venue):
+    t = float(row.get('time', 0))
+    # Pocket Option OTC candles use broker clock UTC+2 in OTCharts.
+    if venue == 'otc': t -= 7200
+    return {'time': int(t), 'open': float(row['open']), 'high': float(row['high']),
+            'low': float(row['low']), 'close': float(row['close'])}
+
+
+def seed_history(venue, symbol, tf, limit=450):
+    data = api_get('/v1/candles', {'venue': venue, 'symbol': symbol, 'tf': tf, 'limit': limit}).json()
+    rows = data.get('candles') or data.get('data') or []
+    parsed = [parse_candle(x, venue) for x in rows]
+    with LOCK:
+        q = CANDLES[venue][symbol]
+        q.clear()
+        for c in parsed: q.append(c)
+    log.info('Warm-up %s %s: %s candles', venue, symbol, len(parsed))
+
+
+def add_tick(symbol, raw_time, price):
+    # OTCharts Pocket Option feed clock is UTC+2; convert to UTC bucket.
+    ts = int(float(raw_time)) - 7200
+    LAST_TICK[symbol] = ts
+    bucket = ts // 10 * 10
+    with LOCK:
+        cur = LIVE_BUCKETS[symbol].get('current')
+        if cur is None:
+            LIVE_BUCKETS[symbol]['current'] = {'time': bucket, 'open': price, 'high': price, 'low': price, 'close': price}
+            return
+        if bucket < cur['time']:
+            return
+        if bucket == cur['time']:
+            cur['high'] = max(cur['high'], price); cur['low'] = min(cur['low'], price); cur['close'] = price
+            return
+        # Append the last completed bucket even if the feed skipped one or more
+        # intervals. Missing intervals are never fabricated.
+        CANDLES['otc'][symbol].append(cur.copy())
+        LIVE_BUCKETS[symbol]['current'] = {'time': bucket, 'open': price, 'high': price, 'low': price, 'close': price}
+
+
+def otc_stream_loop():
+    symbols = ','.join(OTC_SYMBOLS)
+    while not STOP.is_set():
+        try:
+            log.info('Opening OTC live stream for %d symbols', len(OTC_SYMBOLS))
+            r = api_get('/v1/stream', {'venue': 'otc', 'symbol': symbols}, timeout=(15, 45), stream=True)
+            event = None
+            for raw in r.iter_lines(decode_unicode=True):
+                if STOP.is_set(): break
+                if not raw: event = None; continue
+                if raw.startswith('event:'):
+                    event = raw.split(':', 1)[1].strip(); continue
+                if raw.startswith('data:'):
+                    try: payload = json.loads(raw.split(':', 1)[1].strip())
+                    except Exception: continue
+                    if event == 'tick' or ('price' in payload and 'symbol' in payload and 'time' in payload):
+                        sym = payload.get('symbol')
+                        if sym in OTC_SYMBOLS:
+                            add_tick(sym, payload['time'], float(payload['price']))
+                    elif event in ('closed', 'dropped', 'replaced'):
+                        log.warning('OTC stream %s: %s', event, payload)
+            r.close()
+        except Exception as e:
+            log.warning('OTC stream reconnect: %s', e)
+        STOP.wait(3)
+
+
+def forex_poll_loop():
+    # One request per real-market pair per minute; do not poll candle history more frequently.
+    if not FOREX_ENABLED:
+        return
+    while not STOP.is_set():
+        now = time.time()
+        # poll shortly after each minute closes
+        delay = 2 - (now % 60)
+        if delay > 0: STOP.wait(delay)
+        for sym in FOREX_SYMBOLS:
+            if STOP.is_set(): break
+            try:
+                data = api_get('/v1/candles', {'venue': 'forex', 'symbol': sym, 'tf': 60, 'limit': 400}).json()
+                rows = data.get('candles') or data.get('data') or []
+                parsed = [parse_candle(x, 'forex') for x in rows]
+                with LOCK:
+                    q = CANDLES['forex'][sym]
+                    for c in parsed:
+                        if not q or c['time'] > q[-1]['time']:
+                            q.append(c)
+                        elif c['time'] == q[-1]['time']:
+                            q[-1] = c
+                if not rows: log.warning('No forex candles for %s', sym)
+            except Exception as e:
+                log.warning('Forex %s fetch failed: %s', sym, e)
+        # keep the loop aligned; 10 pairs x 1 request per minute
+
+
+def aggregate(rows, bucket_sec, tf):
+    """Merge candles of length tf into completed candles of length bucket_sec."""
+    out, cur = [], None
+    for c in rows:
+        b = c['time'] // bucket_sec * bucket_sec
+        if cur is None or cur['time'] != b:
+            if cur is not None:
+                out.append(cur)
+            cur = {'time': b, 'open': c['open'], 'high': c['high'], 'low': c['low'], 'close': c['close']}
+        else:
+            cur['high'] = max(cur['high'], c['high'])
+            cur['low'] = min(cur['low'], c['low'])
+            cur['close'] = c['close']
+    # keep the last bucket only if its final source candle closes the bucket
+    if cur is not None and rows[-1]['time'] + tf >= cur['time'] + bucket_sec:
+        out.append(cur)
+    return out
+
+
+def ema(vals, n):
+    k = 2.0 / (n + 1)
+    e = vals[0]
+    out = [e]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def trend_state(rows, symbol, venue, min_pips=None):
+    """Trend is determined only by EMA 50 versus EMA 150 on completed 10s OTC candles."""
+    if venue != 'otc' or len(rows) < EMA_SLOW + 5:
+        return 'RANGE', 0.0
+    closes = [c['close'] for c in rows]
+    fast, slow = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    gap = (fast[-1] - slow[-1]) / pip_size(symbol)
+    if fast[-1] > slow[-1]:
+        return 'UP', gap
+    if fast[-1] < slow[-1]:
+        return 'DOWN', gap
+    return 'RANGE', gap
+
+
+def zigzag_pivots(rows, depth=ZIGZAG_DEPTH):
+    """Return confirmed ZigZag pivots only. A pivot is usable after `depth` candles close to its right."""
+    if depth < 1 or len(rows) < 2 * depth + 5:
+        return []
+    pivots = []
+    # The last `depth` candles cannot confirm a pivot yet, so they are deliberately excluded.
+    for i in range(depth, len(rows) - depth):
+        window = rows[i - depth:i + depth + 1]
+        high = rows[i]['high']
+        low = rows[i]['low']
+        is_high = high == max(c['high'] for c in window) and sum(c['high'] == high for c in window) == 1
+        is_low = low == min(c['low'] for c in window) and sum(c['low'] == low for c in window) == 1
+        if is_high == is_low:  # neither pivot, or an ambiguous outside candle
+            continue
+        pivot = {'type': 'H' if is_high else 'L', 'price': high if is_high else low,
+                 'index': i, 'time': rows[i]['time']}
+        if pivots and pivots[-1]['type'] == pivot['type']:
+            # Keep only the more extreme point when consecutive pivots have the same type.
+            more_extreme = (pivot['price'] > pivots[-1]['price']) if pivot['type'] == 'H' else (pivot['price'] < pivots[-1]['price'])
+            if more_extreme:
+                pivots[-1] = pivot
+        else:
+            pivots.append(pivot)
+    return pivots
+
+
+def zigzag_structure(rows):
+    """Bullish = higher high + higher low; bearish = lower high + lower low, using confirmed pivots."""
+    pivots = zigzag_pivots(rows)
+    if len(pivots) < 4:
+        return 'UNCONFIRMED', pivots
+    last4 = pivots[-4:]
+    types = ''.join(p['type'] for p in last4)
+    if types not in ('LHLH', 'HLHL'):
+        return 'RANGE', pivots
+    highs = [p['price'] for p in last4 if p['type'] == 'H']
+    lows = [p['price'] for p in last4 if p['type'] == 'L']
+    if len(highs) == 2 and len(lows) == 2:
+        if highs[1] > highs[0] and lows[1] > lows[0]:
+            return 'UP', pivots
+        if highs[1] < highs[0] and lows[1] < lows[0]:
+            return 'DOWN', pivots
+    return 'RANGE', pivots
+
+
+def macd_values(rows):
+    closes = [c['close'] for c in rows]
+    if len(closes) < MACD_SLOW + MACD_SIGNAL + 5:
+        return None, None, None
+    fast, slow = ema(closes, MACD_FAST), ema(closes, MACD_SLOW)
+    line = [a - b for a, b in zip(fast, slow)]
+    sig = ema(line, MACD_SIGNAL)
+    return line[-1], sig[-1], line[-1] - sig[-1]
+
+
+def candle_confirmation(candle, direction, recent_rows=None):
+    span = candle['high'] - candle['low']
+    if span <= 0:
+        return False, 0.0, 0.0
+    body = abs(candle['close'] - candle['open']) / span
+    ranges = [(c['high'] - c['low']) for c in (recent_rows or [])[-10:] if c['high'] > c['low']]
+    avg = sum(ranges) / len(ranges) if ranges else span
+    relative = span / avg if avg > 0 else 0.0
+    if relative < MIN_CANDLE_RANGE_RATIO:
+        return False, body * 100, relative
+    if direction == 'CALL':
+        ok = candle['close'] > candle['open'] and body >= MIN_CANDLE_BODY_RATIO and (candle['high']-candle['close'])/span <= CANDLE_CLOSE_EDGE_RATIO
+    else:
+        ok = candle['close'] < candle['open'] and body >= MIN_CANDLE_BODY_RATIO and (candle['close']-candle['low'])/span <= CANDLE_CLOSE_EDGE_RATIO
+    return ok, body * 100, relative
+
+
+CSV_FIELDS = ['utc_time', 'venue', 'symbol', 'direction', 'trend', 'ema50', 'ema150',
+              'zigzag_state', 'zigzag_last_pivot', 'macd', 'macd_signal', 'macd_hist', 'candle_body_pct', 'entry', 'exit', 'expiry_s', 'suggested_s', 'result']
+
+
+def track_signal(venue, sym, signal):
+    """Track sent signals for outcome scoring at 20/30/60 seconds."""
+    tf = 10
+    close_t = signal['time'] + tf
+    dc = dec(sym.replace('_otc', ''))
+    with LOCK:
+        for expiry in (20, 30, 60):
+            PENDING.append({'venue': venue, 'sym': sym, 'dir': signal['direction'],
+                            'entry': signal['price'], 'due': close_t + expiry,
+                            'exp': expiry, 'suggested': signal['expiry'],
+                            'trend': signal['trend'], 'ema50': signal['ema50'],
+                            'ema150': signal['ema150'], 'zigzag_state': signal['zigzag_state'],
+                            'zigzag_last_pivot': signal['zigzag_last_pivot'], 'macd': signal['macd'], 'macd_signal': signal['macd_signal'], 'macd_hist': signal['macd_hist'], 'candle_body_pct': signal['candle_body_pct'], 'tf': tf, 'sig_time': close_t})
+
+
+
+
+def record_result(row):
+    RESULTS.append(row)
+    try:
+        new = not os.path.exists(SIGNAL_LOG)
+        with open(SIGNAL_LOG, 'a', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+    except Exception as e:
+        log.warning('Could not write %s: %s', SIGNAL_LOG, type(e).__name__)
+
+
+def resolve_pending():
+    try:
+        done, now = [], time.time()
+        with LOCK:
+            keep = []
+            for p in PENDING:
+                rows = CANDLES[p['venue']][p['sym']]
+                exit_c = None
+                for c in reversed(rows):          # earliest candle that closes at/after the expiry time
+                    if c['time'] + p['tf'] >= p['due']:
+                        exit_c = c
+                    else:
+                        break
+                if exit_c is None:
+                    if now <= p['due'] + 180:
+                        keep.append(p)
+                    continue
+                if exit_c['time'] + p['tf'] - p['due'] > 2 * p['tf']:
+                    continue                      # feed gap: no reliable exit price
+                ex = exit_c['close']
+                if ex == p['entry']:
+                    res = 'DRAW'
+                elif (ex > p['entry']) == (p['dir'] == 'CALL'):
+                    res = 'WIN'
+                else:
+                    res = 'LOSS'
+                dc = dec(p['sym'].replace('_otc', ''))
+                done.append({'utc_time': datetime.fromtimestamp(p['sig_time'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                             'venue': p['venue'], 'symbol': p['sym'].replace('_otc', ''), 'direction': p['dir'],
+                             'trend': p['trend'], 'ema50': f"{p['ema50']:.{dc}f}", 'ema150': f"{p['ema150']:.{dc}f}",
+                             'zigzag_state': p['zigzag_state'], 'zigzag_last_pivot': p['zigzag_last_pivot'],
+                             'macd': f"{p['macd']:.8f}", 'macd_signal': f"{p['macd_signal']:.8f}",
+                             'macd_hist': f"{p['macd_hist']:.8f}", 'candle_body_pct': f"{p['candle_body_pct']:.1f}",
+                             'entry': f"{p['entry']:.{dc}f}", 'exit': f"{ex:.{dc}f}",
+                             'expiry_s': p['exp'], 'suggested_s': p['suggested'], 'result': res})
+            PENDING[:] = keep
+        for row in done:
+            record_result(row)
+    except Exception as e:
+        log.warning('resolve_pending: %s', type(e).__name__)
+
+
+def load_results():
+    global SIGNAL_LOG
+    try:
+        if os.path.exists(SIGNAL_LOG):
+            with open(SIGNAL_LOG, encoding='utf-8') as f:
+                header = next(csv.reader(f), [])
+            if header != CSV_FIELDS:
+                base, ext = os.path.splitext(SIGNAL_LOG)
+                SIGNAL_LOG = os.getenv('EMA_ZIGZAG_SIGNAL_LOG', base + '_ema_zigzag' + (ext or '.csv'))
+        with open(SIGNAL_LOG, encoding='utf-8') as f:
+            rd = csv.DictReader(f)
+            rows = list(rd)
+        for r in rows:
+            # Only load rows recorded by this EMA/MACD/ZigZag strategy; older strategy rows are ignored.
+            if not all(k in r for k in ('ema50', 'ema150', 'zigzag_state', 'zigzag_last_pivot')):
+                continue
+            r['expiry_s'] = int(r['expiry_s'])
+            r['suggested_s'] = int(r['suggested_s'])
+            RESULTS.append(r)
+        log.info('Loaded %d EMA/MACD/ZigZag results from %s', len(RESULTS), SIGNAL_LOG)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning('Could not read %s: %s', SIGNAL_LOG, type(e).__name__)
+
+
+def _wl(rs):
+    w = sum(1 for r in rs if r['result'] == 'WIN')
+    l = sum(1 for r in rs if r['result'] == 'LOSS')
+    return w, l, (100.0 * w / (w + l) if w + l else 0.0)
+
+
+def stats_text():
+    if not RESULTS:
+        return 'ما فيه نتائج بعد. كل إشارة تُسجَّل نتيجتها بعد 20/30/60 ثانية.'
+    lines = [f'📊 إحصائيات {len(RESULTS)} نتيجة | استراتيجية EMA 50/150 + ZigZag']
+    for expiry in (20, 30, 60):
+        rs = [r for r in RESULTS if r['expiry_s'] == expiry]
+        if rs:
+            w, l, pct = _wl(rs)
+            lines.append(f'• {expiry}ث: {w} ربح / {l} خسارة = {pct:.0f}%')
+    suggested = [r for r in RESULTS if r['expiry_s'] == r['suggested_s']]
+    if suggested:
+        w, l, pct = _wl(suggested)
+        lines.append(f'بالمدة المقترحة: {w} / {l} = {pct:.0f}%')
+    if len(RESULTS) < 100:
+        lines.append('⚠️ العينة أقل من 100 إشارة؛ النسبة أولية وليست ضمانًا.')
+    return '\n'.join(lines)
+
+
+def trend_report():
+    names = {'UP': 'صاعد 📈', 'DOWN': 'هابط 📉', 'RANGE': 'غير محدد ↔️'}
+    out = ['الترند على فريم 10 ثوانٍ | EMA 50 مقابل EMA 150']
+    for sym in OTC_SYMBOLS:
+        with LOCK: rows = list(CANDLES['otc'][sym])
+        st, gap = trend_state(rows, sym.replace('_otc', ''), 'otc')
+        out.append(f'{sym.replace("_otc", "")}: {names[st]} | فرق المتوسطين {gap:+.1f} pip')
+    return '\n'.join(out)
+
+
+def assess_new_strategy(rows, symbol, count_diag=False):
+    """Require a MACD cross within the last 3 completed candles, EMA trend, confirmed ZigZag structure, price and candle confirmation."""
+    key = symbol.replace('_otc', '')
+    def hit(reason):
+        if count_diag: DIAG_COUNTS[key][reason] += 1
+        return None
+    if len(rows) < max(EMA_SLOW + 10, MACD_SLOW + MACD_SIGNAL + 12):
+        return hit('insufficient_history')
+    closes = [c['close'] for c in rows]
+    ema50_series, ema150_series = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    ema50, ema150 = ema50_series[-1], ema150_series[-1]
+    zigzag_state, pivots = zigzag_structure(rows)
+    macd_line, macd_sig, macd_hist = macd_values(rows)
+    if macd_line is None:
+        return hit('indicator_not_ready')
+    # Search only completed candles: lag 0 = latest closed candle, lag 1 = one candle earlier, etc.
+    bull = bear = False
+    cross_age = None
+    for lag in range(min(MACD_CROSS_LOOKBACK, len(rows) - (MACD_SLOW + MACD_SIGNAL + 5) + 1)):
+        sample = rows if lag == 0 else rows[:-lag]
+        current_line, current_sig, _ = macd_values(sample)
+        previous_line, previous_sig, _ = macd_values(sample[:-1])
+        if current_line is None or previous_line is None:
+            continue
+        if previous_line <= previous_sig and current_line > current_sig:
+            bull, cross_age = True, lag
+            break
+        if previous_line >= previous_sig and current_line < current_sig:
+            bear, cross_age = True, lag
+            break
+    last, prev = rows[-1], rows[-2]
+    if ema50 > ema150:
+        if count_diag: DIAG_COUNTS[key]['ema_up'] += 1
+        if not bull: return hit('no_macd_bull_cross')
+        if zigzag_state != 'UP': return hit('zigzag_not_bullish')
+        direction, trend = 'CALL', 'UP'
+        if last['close'] <= prev['close']: return hit('price_not_up')
+    elif ema50 < ema150:
+        if count_diag: DIAG_COUNTS[key]['ema_down'] += 1
+        if not bear: return hit('no_macd_bear_cross')
+        if zigzag_state != 'DOWN': return hit('zigzag_not_bearish')
+        direction, trend = 'PUT', 'DOWN'
+        if last['close'] >= prev['close']: return hit('price_not_down')
+    else:
+        return hit('ema_range')
+    if count_diag: DIAG_COUNTS[key]['macd_cross_' + direction.lower()] += 1
+    candle_ok, body_pct, range_ratio = candle_confirmation(last, direction, rows[-11:-1])
+    if not candle_ok:
+        return hit('candle_rejected')
+    if count_diag: DIAG_COUNTS[key]['qualified'] += 1
+    return {'direction': direction, 'price': last['close'], 'time': last['time'],
+            'trend': trend, 'ema50': ema50, 'ema150': ema150,
+            'zigzag_state': zigzag_state,
+            'zigzag_last_pivot': (f"{pivots[-1]['type']}@{pivots[-1]['price']:.{dec(symbol)}f}" if pivots else 'N/A'),
+            'macd': macd_line,
+            'macd_signal': macd_sig, 'macd_hist': macd_hist, 'macd_cross_age': cross_age,
+            'candle_body_pct': body_pct, 'candle_range_ratio': range_ratio, 'expiry': 30}
+
+
+def detailed_diag_report():
+    labels = {'ema_up':'ترند صاعد','ema_down':'ترند هابط','macd_cross_call':'تقاطع MACD صاعد','macd_cross_put':'تقاطع MACD هابط',
+              'no_macd_bull_cross':'رفض: لا يوجد تقاطع MACD صاعد','no_macd_bear_cross':'رفض: لا يوجد تقاطع MACD هابط',
+              'zigzag_not_bullish':'رفض: ZigZag لا يؤكد قممًا وقيعانًا صاعدة','zigzag_not_bearish':'رفض: ZigZag لا يؤكد قممًا وقيعانًا هابطة',
+              'price_not_up':'رفض: السعر لا يؤكد الصعود','price_not_down':'رفض: السعر لا يؤكد الهبوط',
+              'candle_rejected':'رفض: الشمعة ضعيفة/صغيرة','ema_range':'رفض: المتوسطات بلا اتجاه واضح',
+              'qualified':'فرص استوفت الشروط','insufficient_history':'تاريخ شموع غير كافٍ','indicator_not_ready':'المؤشرات غير جاهزة'}
+    out = ['🔬 تشخيص شروط الاستراتيجية (منذ تشغيل البوت)']
+    for sym in OTC_SYMBOLS:
+        name = sym.replace('_otc','')
+        counts = DIAG_COUNTS[name]
+        out.append(name + ': ' + (' | '.join(f'{labels.get(k,k)}: {v}' for k,v in counts.items()) if counts else 'لم تسجل تحليلات بعد'))
+    return '\n'.join(out)
+
+
+def format_new_signal(symbol, signal):
+    name = symbol.replace('_otc', '')
+    dc = dec(name)
+    direction = 'أعلى 🟢 CALL' if signal['direction'] == 'CALL' else 'أقل 🔴 PUT'
+    trend = 'صاعد 📈' if signal['trend'] == 'UP' else 'هابط 📉'
+    close_time = datetime.fromtimestamp(signal['time'] + 10, timezone.utc)
+    macd_dir = 'صاعد' if signal['macd_hist'] > 0 else 'هابط'
+    return (f'🔔 إشارة EMA + MACD + ZigZag + الشموع — OTC\n'
+            f'⏱ الفريم: 10 ثوانٍ | {name}\nالاتجاه: {direction}\n'
+            f'السعر المرجعي: {signal["price"]:.{dc}f}\nالترند: {trend} | EMA 50: {signal["ema50"]:.{dc}f} | EMA 150: {signal["ema150"]:.{dc}f}\n'
+            f'MACD: {macd_dir} | الهيستوجرام {signal["macd_hist"]:.6f}\n'
+            f'ZigZag: {"هيكل صاعد HH/HL" if signal["zigzag_state"] == "UP" else "هيكل هابط LH/LL"} | آخر نقطة مؤكدة: {signal["zigzag_last_pivot"]}\n'
+            f'تأكيد السعر: نعم | جسم الشمعة: {signal["candle_body_pct"]:.0f}% | حجمها النسبي: {signal["candle_range_ratio"]:.2f}x\n'
+            f'⏳ الانتهاء المقترح: {signal["expiry"]} ثانية | إغلاق شمعة التأكيد: {close_time.strftime("%H:%M:%S")} UTC\n'
+            '⚠️ تنبيه تجريبي فقط؛ لا ينفذ البوت صفقات تلقائيًا.')
+
+
+
+def entry_is_fresh(sym, sig):
+    """OTC only: drop a signal that is already stale (delayed feed, or price already ran away
+    from the confirmation close), so an alert never asks for a late entry."""
+    try:
+        with LOCK:
+            cur = LIVE_BUCKETS[sym].get('current')
+        last_tick = LAST_TICK.get(sym)
+        if cur is None or last_tick is None:
+            return True
+        pip = pip_size(sym.replace('_otc', ''))
+        age = last_tick - (sig['time'] + 10)
+        drift = abs(cur['close'] - sig['price']) / pip
+        if age > MAX_SIGNAL_AGE_SECONDS or drift > MAX_DRIFT_PIPS + 1e-9:
+            log.info('Skipped late signal %s: age %ss, drift %.2f pip', sym, age, drift)
+            return False
+    except Exception:
+        return True
+    return True
+
+
+
+
+def handle_new_strategy(sym, rows):
+    signal = assess_new_strategy(rows, sym.replace('_otc', ''), count_diag=True)
+    if not signal or not entry_is_fresh(sym, signal):
+        return
+    key = ('otc', sym)
+    now = time.time()
+    if now - LAST_ALERT.get(key, 0) < COOLDOWN_SECONDS:
+        return
+    send(format_new_signal(sym, signal))
+    LAST_ALERT[key] = now
+    track_signal('otc', sym, signal)
+
+
+def scan_loop():
+    while not STOP.is_set():
+        for sym in OTC_SYMBOLS:
+            with LOCK: rows = list(CANDLES['otc'][sym])
+            if len(rows) < EMA_SLOW + 10:
+                continue
+            last_t = rows[-1]['time']
+            key = ('otc', sym)
+            if LAST_PROCESSED.get(key) == last_t:
+                continue
+            LAST_PROCESSED[key] = last_t
+            try:
+                handle_new_strategy(sym, rows)
+            except Exception as e:
+                log.warning('EMA/ZigZag %s failed: %s: %s', sym, type(e).__name__, e)
+        resolve_pending()
+        STOP.wait(1)
+
+
+
+
+def telegram_loop():
+    if not TG_TOKEN: return
+    offset = None
+    try:
+        info = telegram('getWebhookInfo') or {}
+        if info.get('url'):
+            log.warning('Telegram webhook is configured; removing it because this bot uses getUpdates polling')
+            telegram('deleteWebhook', {'drop_pending_updates': False})
+    except Exception as e:
+        log.warning('Telegram webhook check failed: %s', type(e).__name__)
+    while not STOP.is_set():
+        try:
+            params = {'timeout': 20}
+            if offset is not None: params['offset'] = offset
+            r = requests.get(f'https://api.telegram.org/bot{TG_TOKEN}/getUpdates', params=params, timeout=30)
+            if r.status_code == 409:
+                log.error('Telegram 409 Conflict: another bot instance is polling this token. Keep only one Railway replica/process.')
+                STOP.wait(10)
+                continue
+            r.raise_for_status()
+            for update in r.json().get('result', []):
+                offset = update['update_id'] + 1
+                msg = update.get('message') or {}
+                chat = str((msg.get('chat') or {}).get('id', ''))
+                txt = (msg.get('text') or '').strip().lower()
+                if not chat or (CHAT_ID and chat != str(CHAT_ID)): continue
+                if txt in ('/start','/help'):
+                    telegram('sendMessage', {'chat_id': chat, 'text':
+                        'البوت تنبيهات فقط وعلى OTC بفريم 10 ثوانٍ.\n'
+                        'الاستراتيجية: تقاطع MACD خلال آخر 3 شمعات مكتملة + EMA50/150 للترند فقط + ZigZag المؤكد + تأكيد السعر والشمعة.\n'
+                        'CALL: تقاطع MACD صاعد خلال آخر 3 شمعات مكتملة، EMA50 فوق EMA150، وZigZag يؤكد قمة أعلى وقاعًا أعلى مع شمعة صاعدة قوية.\n'
+                        'PUT: تقاطع MACD هابط خلال آخر 3 شمعات مكتملة، EMA50 تحت EMA150، وZigZag يؤكد قمة أدنى وقاعًا أدنى مع شمعة هابطة قوية.\n'
+                        'لا نشترط تقاطع المتوسطات ولا اشتراط السعر فوق/تحت EMA50؛ المتوسطات للترند فقط. الانتهاء 30 ثانية.\n'
+                        '/status حالة التشغيل | /diag تشخيص الاتصال | /diagstrategy تشخيص شروط الإشارات | /trend الترند الحالي | /stats النتائج.'})
+                elif txt == '/diagstrategy':
+                    telegram('sendMessage', {'chat_id': chat, 'text': detailed_diag_report()})
+                elif txt == '/stats':
+                    telegram('sendMessage', {'chat_id': chat, 'text': stats_text()})
+                elif txt == '/trend':
+                    telegram('sendMessage', {'chat_id': chat, 'text': trend_report()})
+                elif txt in ('/status', '/diag'):
+                    with LOCK:
+                        counts = {v: {k: len(q) for k, q in CANDLES[v].items()} for v in CANDLES}
+                        latest = {v: {k: (q[-1]['time'] if q else None) for k, q in CANDLES[v].items()} for v in CANDLES}
+                        ticks = dict(LAST_TICK)
+                    if txt == '/status':
+                        report = (f'البوت يعمل. OTC={len(OTC_SYMBOLS)} زوج، Forex={len(FOREX_SYMBOLS) if FOREX_ENABLED else 0} زوج.\n'
+                                  f'الشموع المحمّلة: {json.dumps(counts, ensure_ascii=False)}')
+                    else:
+                        otc_stream = ', '.join(f'{x}: {"وصلت بيانات" if x in ticks else "لم تصل بيانات بعد"}' for x in OTC_SYMBOLS)
+                        report = ('🔬 تشخيص البوت\n'
+                                  f'OTC: {len(OTC_SYMBOLS)} زوج | Forex مفعّل: {"نعم" if FOREX_ENABLED else "لا"}\n'
+                                  f'عدد الشموع: {json.dumps(counts, ensure_ascii=False)}\n'
+                                  f'آخر إغلاق UTC: {json.dumps(latest, ensure_ascii=False)}\n'
+                                  f'حالة بث OTC: {otc_stream}\n'
+                                  'شروط الاستراتيجية: تقاطع MACD خلال آخر 3 شمعات مكتملة + EMA50/150 للترند فقط + ZigZag المؤكد + تأكيد السعر والشمعة. استخدم /diagstrategy لتفصيل أسباب رفض الإشارات.' )
+                    telegram('sendMessage', {'chat_id': chat, 'text': report})
+        except Exception as e:
+            log.warning('Telegram polling: %s', type(e).__name__); STOP.wait(3)
+
+
+def startup():
+    global FOREX_ENABLED
+    if not API_KEY: raise SystemExit('ضع OTCHARTS_API_KEY في Railway Variables')
+    if not TG_TOKEN or not CHAT_ID: raise SystemExit('ضع BOT_TOKEN و ALERT_CHAT_ID في Railway Variables')
+    # Verify account books first; no secret is printed.
+    venues = None
+    for attempt in range(1, 7):                  # a temporary API error must not crash the deployment
+        try:
+            venues = api_get('/v1/venues').json().get('venues', [])
+            break
+        except Exception as e:
+            log.warning('OTCharts /v1/venues attempt %d/6 failed: %s', attempt, e)
+            if attempt == 6: raise
+            time.sleep(5 * attempt)
+    access = {v['id']: v.get('open', False) for v in venues}
+    if not access.get('otc'): raise SystemExit('حساب OTCharts لا يفتح كتاب otc (Pocket Option OTC).')
+    FOREX_ENABLED = False  # OTC-only, on 10-second candles.
+    # Warm-up: one historical request per OTC pair, 5-second candles aggregated into 10-second candles.
+    for sym in OTC_SYMBOLS:
+        try:
+            data = api_get('/v1/candles', {'venue':'otc','symbol':sym,'tf':5,'limit':500}).json()
+            raw = data.get('candles') or []
+            parsed = [parse_candle(x,'otc') for x in raw]
+            grouped = defaultdict(list)
+            for c in parsed:
+                b = c['time'] // 10 * 10
+                grouped[b].append(c)
+            with LOCK:
+                q=CANDLES['otc'][sym]; q.clear()
+                for b, parts in sorted(grouped.items()):
+                    # A complete 10s warm-up candle must contain both 5s halves.
+                    starts = sorted({x['time'] for x in parts})
+                    if len(starts) != 2 or starts[1] - starts[0] != 5 or starts[0] // 10 * 10 != b:
+                        continue
+                    parts.sort(key=lambda x: x['time'])
+                    q.append({'time': b, 'open': parts[0]['open'],
+                              'high': max(x['high'] for x in parts),
+                              'low': min(x['low'] for x in parts),
+                              'close': parts[-1]['close']})
+        except Exception as e: log.warning('OTC history %s unavailable: %s', sym, e)
+    load_results()
+    send('✅ بدأ البوت باستراتيجية EMA 50/150 + MACD + ZigZag المؤكد على OTC بفريم 10 ثوانٍ. CALL عند الترند الصاعد وهيكل ZigZag صاعد (قمة أعلى وقاع أعلى)، وPUT عند الترند الهابط وهيكل ZigZag هابط (قمة أدنى وقاع أدنى)، مع تقاطع MACD خلال آخر 3 شمعات وتأكيد السعر والشمعة. الانتهاء المقترح 30 ثانية. تنبيهات فقط دون تنفيذ صفقات.')
+
+
+def main():
+    startup()
+    threads = [threading.Thread(target=otc_stream_loop, daemon=True),
+               threading.Thread(target=forex_poll_loop, daemon=True),
+               threading.Thread(target=scan_loop, daemon=True),
+               threading.Thread(target=telegram_loop, daemon=True)]
+    for t in threads: t.start()
+    try:
+        while True: time.sleep(1)
+    except KeyboardInterrupt:
+        STOP.set()
+
+if __name__ == '__main__':
+    main()
